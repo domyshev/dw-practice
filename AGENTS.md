@@ -16,4 +16,4 @@ Fixture definitions, custom ports and the mock-only reset endpoint are documente
 
 # Release versioning
 
-Before each production deployment, increment the patch component of the version in `package.json` and `package-lock.json` by one (for example, `0.1.0` to `0.1.1`). Increment the minor component only when the patch component cannot be increased, resetting the patch component to zero. Version components are integers, so `0.1.9` is followed by `0.1.10`; nine is not a limit. Keep the displayed version synchronized with these files.
+Before each production deployment, and before any deployment if any changes have been made since the previous deployment, increment the version by the smallest possible amount: increase the patch component in `package.json` and `package-lock.json` by one (for example, `0.1.0` to `0.1.1`). Increment the minor component only when the patch component cannot be increased, resetting the patch component to zero. Version components are integers, so `0.1.9` is followed by `0.1.10`; nine is not a limit. Keep the displayed version synchronized with these files.
