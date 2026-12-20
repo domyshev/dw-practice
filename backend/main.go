@@ -58,15 +58,16 @@ type audit struct {
 	After   *entry `json:"after"`
 }
 type app struct {
-	db         *sql.DB
-	postgres   bool
-	secret     string
-	origin     string
-	production bool
-	emailMode  string
-	mock       bool
-	send       func(context.Context, string, string) error
-	mu         sync.Mutex
+	db            *sql.DB
+	postgres      bool
+	secret        string
+	origin        string
+	production    bool
+	emailMode     string
+	allowedEmails map[string]bool
+	mock          bool
+	send          func(context.Context, string, string) error
+	mu            sync.Mutex
 }
 type key int
 
@@ -240,6 +241,10 @@ func (a *app) requestCode(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, "Enter a valid email address")
 		return
 	}
+	if len(a.allowedEmails) > 0 && !a.allowedEmails[email] {
+		respond(w, 202, map[string]string{"message": "Your sign-in code is on its way"})
+		return
+	}
 	ip, _, _ := net.SplitHostPort(r.RemoteAddr)
 	id, code, err := a.prepareCode(email, ip)
 	if errors.Is(err, errCodeRateLimited) {
@@ -318,7 +323,7 @@ func (a *app) verifyCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email, err := normalize(in.Email)
-	if err != nil || len(in.Code) != 6 {
+	if err != nil || len(in.Code) != 6 || (len(a.allowedEmails) > 0 && !a.allowedEmails[email]) {
 		fail(w, 401, "Invalid or expired code")
 		return
 	}
@@ -703,6 +708,16 @@ func main() {
 			log.Fatal("EMAIL_FROM must contain a valid email address")
 		}
 	}
+	allowedEmails := make(map[string]bool)
+	if raw := os.Getenv("AUTH_ALLOWED_EMAILS"); raw != "" {
+		for _, value := range strings.Split(raw, ",") {
+			email, err := normalize(value)
+			if err != nil {
+				log.Fatal("AUTH_ALLOWED_EMAILS must contain valid email addresses")
+			}
+			allowedEmails[email] = true
+		}
+	}
 	db, err := openPostgres(os.Getenv("DATABASE_URL"))
 	if err != nil {
 		log.Fatal(err)
@@ -712,7 +727,7 @@ func main() {
 	if err = db.QueryRow(`SELECT version FROM schema_version WHERE id=1`).Scan(&schemaVersion); err != nil || schemaVersion != 1 {
 		log.Fatal("PostgreSQL schema is not initialized")
 	}
-	a := &app{db: db, postgres: true, secret: secret, production: production, emailMode: mode, origin: origin}
+	a := &app{db: db, postgres: true, secret: secret, production: production, emailMode: mode, origin: origin, allowedEmails: allowedEmails}
 	a.send = func(ctx context.Context, email, code string) error {
 		if mode == "log" {
 			log.Printf("DEVELOPMENT ONLY — sign-in code for %s: %s", email, code)

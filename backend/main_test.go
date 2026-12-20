@@ -565,3 +565,28 @@ func TestPracticeSender(t *testing.T) {
 		t.Fatal("accepted invalid sender")
 	}
 }
+
+func TestAllowedEmails(t *testing.T) {
+	a, h, codes := fixture(t)
+	outsider := "other@example.com"
+	if call(h, "POST", "/api/auth/request", map[string]string{"email": outsider}, nil).Code != 202 {
+		t.Fatal("open registration request failed")
+	}
+	previousCode := codes[outsider]
+	a.allowedEmails = map[string]bool{"owner@example.com": true}
+	delete(codes, outsider)
+	if call(h, "POST", "/api/auth/request", map[string]string{"email": outsider}, nil).Code != 202 {
+		t.Fatal("unexpected response")
+	}
+	if _, sent := codes[outsider]; sent {
+		t.Fatal("sent code to disallowed address")
+	}
+	if call(h, "POST", "/api/auth/verify", map[string]string{"email": outsider, "code": previousCode}, nil).Code != 401 {
+		t.Fatal("pre-existing code bypassed allowlist")
+	}
+	login(t, h, codes, "owner@example.com")
+	var count int
+	if err := a.db.QueryRow(`SELECT count(*) FROM users`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("unexpected account count: %d (%v)", count, err)
+	}
+}
