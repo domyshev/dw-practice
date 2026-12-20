@@ -1,6 +1,7 @@
 FROM node:24-alpine AS web
 WORKDIR /src
 COPY package.json package-lock.json ./
+COPY npm-vendor ./npm-vendor
 RUN npm ci
 COPY tsconfig.json vite.config.ts ./
 COPY web ./web

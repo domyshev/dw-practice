@@ -13,6 +13,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"karma-practice/backend/sso"
 	"log"
 	"math/big"
 	_ "modernc.org/sqlite"
@@ -65,6 +66,7 @@ type app struct {
 	production    bool
 	emailMode     string
 	allowedEmails map[string]bool
+	sso           *sso.Client
 	mock          bool
 	send          func(context.Context, string, string) error
 	mu            sync.Mutex
@@ -217,6 +219,20 @@ func (a *app) auth(next http.Handler) http.Handler {
 			return
 		}
 		var u user
+		if a.sso != nil {
+			identity, err := a.sso.Session(r.Context(), c.Value)
+			if err != nil {
+				fail(w, 401, "Please sign in")
+				return
+			}
+			u, err = a.ssoUser(identity.Email)
+			if err != nil {
+				internal(w, err)
+				return
+			}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey, u)))
+			return
+		}
 		err = a.db.QueryRow(`SELECT u.id,u.email FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.hash=$1 AND s.expires_at>$2`, digest(c.Value), time.Now().Unix()).Scan(&u.ID, &u.Email)
 		if errors.Is(err, sql.ErrNoRows) {
 			fail(w, 401, "Please sign in")
@@ -241,7 +257,20 @@ func (a *app) requestCode(w http.ResponseWriter, r *http.Request) {
 		fail(w, 422, "Enter a valid email address")
 		return
 	}
-	if len(a.allowedEmails) > 0 && !a.allowedEmails[email] {
+	if a.sso == nil && len(a.allowedEmails) > 0 && !a.allowedEmails[email] {
+		respond(w, 202, map[string]string{"message": "Your sign-in code is on its way"})
+		return
+	}
+	if a.sso != nil {
+		err := a.sso.Request(r.Context(), email)
+		if errors.Is(err, sso.ErrRateLimited) {
+			fail(w, 429, "Too many requests. Please try again later.")
+			return
+		}
+		if err != nil {
+			fail(w, 503, "Email delivery failed. Please try again later.")
+			return
+		}
 		respond(w, 202, map[string]string{"message": "Your sign-in code is on its way"})
 		return
 	}
@@ -323,8 +352,27 @@ func (a *app) verifyCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	email, err := normalize(in.Email)
-	if err != nil || len(in.Code) != 6 || (len(a.allowedEmails) > 0 && !a.allowedEmails[email]) {
+	if err != nil || len(in.Code) != 6 || (a.sso == nil && len(a.allowedEmails) > 0 && !a.allowedEmails[email]) {
 		fail(w, 401, "Invalid or expired code")
+		return
+	}
+	if a.sso != nil {
+		identity, err := a.sso.Verify(r.Context(), email, in.Code)
+		if errors.Is(err, sso.ErrUnauthorized) {
+			fail(w, 401, "Invalid or expired code")
+			return
+		}
+		if err != nil {
+			fail(w, 503, "Authentication unavailable")
+			return
+		}
+		u, err := a.ssoUser(identity.Email)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		http.SetCookie(w, &http.Cookie{Name: a.sessionCookieName(), Value: identity.Token, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode, Expires: time.Unix(identity.ExpiresAt, 0)})
+		respond(w, 200, u)
 		return
 	}
 	if a.mock && !a.production {
@@ -396,9 +444,26 @@ func (a *app) verifyCode(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{Name: a.sessionCookieName(), Value: session, Path: "/", HttpOnly: true, Secure: a.production, SameSite: http.SameSiteLaxMode, MaxAge: 30 * 86400})
 	respond(w, 200, u)
 }
+func (a *app) ssoUser(email string) (user, error) {
+	var u user
+	err := a.db.QueryRow(`SELECT id,email FROM users WHERE email=$1`, email).Scan(&u.ID, &u.Email)
+	if !errors.Is(err, sql.ErrNoRows) {
+		return u, err
+	}
+	if _, err = a.db.Exec(`INSERT INTO users(id,email,created_at) VALUES($1,$2,$3) ON CONFLICT(email) DO NOTHING`, token(), email, now()); err != nil {
+		return u, err
+	}
+	err = a.db.QueryRow(`SELECT id,email FROM users WHERE email=$1`, email).Scan(&u.ID, &u.Email)
+	return u, err
+}
 func (a *app) logout(w http.ResponseWriter, r *http.Request) {
 	c, _ := r.Cookie(a.sessionCookieName())
-	if _, err := a.db.Exec(`DELETE FROM sessions WHERE hash=$1`, digest(c.Value)); err != nil {
+	if a.sso != nil {
+		if err := a.sso.Logout(r.Context(), c.Value); err != nil {
+			fail(w, 503, "Logout could not be completed")
+			return
+		}
+	} else if _, err := a.db.Exec(`DELETE FROM sessions WHERE hash=$1`, digest(c.Value)); err != nil {
 		internal(w, err)
 		return
 	}
@@ -728,6 +793,12 @@ func main() {
 		log.Fatal("PostgreSQL schema is not initialized")
 	}
 	a := &app{db: db, postgres: true, secret: secret, production: production, emailMode: mode, origin: origin, allowedEmails: allowedEmails}
+	if base := os.Getenv("SSO_URL"); base != "" {
+		a.sso, err = sso.New(base, "dw", os.Getenv("SSO_CLIENT_SECRET"))
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
 	a.send = func(ctx context.Context, email, code string) error {
 		if mode == "log" {
 			log.Printf("DEVELOPMENT ONLY — sign-in code for %s: %s", email, code)

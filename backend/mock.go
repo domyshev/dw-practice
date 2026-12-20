@@ -49,6 +49,9 @@ type mockFixtures struct {
 }
 
 func (a *app) sessionCookieName() string {
+	if a.sso != nil {
+		return "__Host-domyshev_sso"
+	}
 	if a.mock {
 		return "dw_mock_session"
 	}
